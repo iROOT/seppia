@@ -364,6 +364,16 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
         "model.layers." + std::to_string(lyr) + ".ple.ple_embedding.ngram_embedding.",
     };
 
+    auto load_fp8_scale = [&](const std::string& pfx) {
+        const std::string sn = pfx + "weight_scale";
+        if (const checkpoint::TensorInfo* ws = bundle.find(sn); ws != nullptr) {
+            SEPPIA_CHECK(ws->storage == weights::Storage::f32 && ws->bytes == sizeof(float),
+                         "ple: unexpected ngram embedding scale format");
+            const std::vector<float> sc = bundle.read_f32(sn);
+            if (!sc.empty()) fp8_scale_ = sc[0];
+        }
+    };
+
     for (const std::string& pfx : prefixes) {
         if (const checkpoint::TensorInfo* single = bundle.find(pfx + "weight"); single != nullptr) {
             storage_ = single->storage;
@@ -375,6 +385,7 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
                          "ple: safetensors table out of bounds");
             shards_.push_back(
                 Shard{mf.data() + single->file_offset, 0, total_rows_, fidx, single->file_offset});
+            load_fp8_scale(pfx);
             start_prefault();
             return true;
         }
@@ -402,7 +413,10 @@ bool PleHostTable::load_from_bundle(const PleParams& params, const checkpoint::B
             row_cursor += rows;
         }
         total_rows_ = row_cursor;
-        if (!shards_.empty()) start_prefault();
+        if (!shards_.empty()) {
+            load_fp8_scale(pfx);
+            start_prefault();
+        }
         return !shards_.empty();
     }
 

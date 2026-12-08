@@ -727,21 +727,9 @@ class Loader {
         ex.gate_up = weights::GateUpLayout::split;
         const bool on_host = moe_pinned != nullptr;
 
+        const std::string layer_tag = "layer " + std::to_string(layer);
         auto alloc_host = [&](std::size_t bytes, std::string_view tensor_name) -> cuda::PinnedHost& {
-            std::string err;
-            auto pinned = cuda::try_pin(bytes, cuda::k_default_pin_headroom_bytes, &err);
-            void* dev = pinned ? pinned->device_ptr(&err) : nullptr;
-            if (!pinned || dev == nullptr) {
-                char hdr[256];
-                std::snprintf(hdr, sizeof(hdr),
-                              "qwen4 load: insufficient pinned host RAM for MoE offload "
-                              "(layer %d, tensor '%.*s', requested %.1f MiB): ",
-                              layer, static_cast<int>(tensor_name.size()), tensor_name.data(),
-                              static_cast<double>(bytes) / k_mib_bytes);
-                SEPPIA_CHECK(false, std::string(hdr) + (err.empty() ? "unknown error" : err));
-            }
-            moe_pinned->push_back(std::move(*pinned));
-            return moe_pinned->back();
+            return alloc_pinned(*moe_pinned, layer_tag, bytes, tensor_name);
         };
 
         auto load_single_3d = [&](const checkpoint::TensorInfo& t, int rows_per_exp, int cols,
@@ -1040,6 +1028,11 @@ class Loader {
                 return ex;
             }
 
+            if (bundle_.contains(pfx + "0.gate_proj.weight") &&
+                bundle_.contains(pfx + "0.gate_proj.weight_scale")) {
+                return load_modelopt_nvfp4_exps(pfx, num_experts, inter, hidden, moe_pinned);
+            }
+
             const checkpoint::TensorInfo& w13 = bundle_.require(pfx + "gate_up_proj");
             const checkpoint::TensorInfo& w2 = bundle_.require(pfx + "down_proj");
             load_single_3d(w13, 2 * inter, hidden, true, ex.w13, ex.w13_scale, ex.w13_factor,
@@ -1149,6 +1142,7 @@ class Loader {
     std::vector<std::byte> nvfp4_raw_;
     std::vector<std::byte> exl3_suh_buf_;
     bool exl3_mcg_verified_ = false;
+    bool modelopt_nvfp4_logged_ = false;
     int exl3_dense_count_ = 0;
     int exl3_transcoded_count_ = 0;
     int exl3_stacked_hc_di_ = 0;
@@ -1160,6 +1154,143 @@ class Loader {
     int exl3_stripped_moe_layers_ = 0;
     std::size_t exl3_gpu_bytes_ = 0;
     std::size_t exl3_transcoded_bytes_ = 0;
+
+    cuda::PinnedHost& alloc_pinned(std::vector<cuda::PinnedHost>& sink, std::string_view tag,
+                                   std::size_t bytes, std::string_view tensor_name) {
+        std::string err;
+        auto pinned = cuda::try_pin(bytes, cuda::k_default_pin_headroom_bytes, &err);
+        void* dev = pinned ? pinned->device_ptr(&err) : nullptr;
+        if (!pinned || dev == nullptr) {
+            char hdr[256];
+            std::snprintf(hdr, sizeof(hdr),
+                          "qwen4 load: insufficient pinned host RAM for MoE offload "
+                          "(%.*s, tensor '%.*s', requested %.1f MiB): ",
+                          static_cast<int>(tag.size()), tag.data(),
+                          static_cast<int>(tensor_name.size()), tensor_name.data(),
+                          static_cast<double>(bytes) / k_mib_bytes);
+            SEPPIA_CHECK(false, std::string(hdr) + (err.empty() ? "unknown error" : err));
+        }
+        sink.push_back(std::move(*pinned));
+        return sink.back();
+    }
+
+    weights::Expert load_modelopt_nvfp4_exps(const std::string& pfx, int num_experts, int inter,
+                                             int hidden,
+                                             std::vector<cuda::PinnedHost>* moe_pinned) {
+        const bool on_host = moe_pinned != nullptr;
+        weights::Expert ex{};
+        ex.gate_up = weights::GateUpLayout::interleaved;
+
+        SEPPIA_CHECK(num_experts > 0 && hidden > 0 && inter > 0 && (hidden % 16) == 0 &&
+                         (inter % 16) == 0,
+                     "qwen4 load: ModelOpt NVFP4 requires positive dims divisible by 16");
+
+        const std::size_t e_cnt = static_cast<std::size_t>(num_experts);
+        const std::size_t i_cnt = static_cast<std::size_t>(inter);
+        const std::size_t h_cnt = static_cast<std::size_t>(hidden);
+        const std::size_t gu_rows = 2u * i_cnt;
+        const std::size_t gu_code_row = h_cnt / 2;
+        const std::size_t gu_scale_row = h_cnt / 16;
+        const std::size_t dn_code_row = i_cnt / 2;
+        const std::size_t dn_scale_row = i_cnt / 16;
+        const std::size_t gu_w_b = i_cnt * gu_code_row;
+        const std::size_t gu_s_b = i_cnt * gu_scale_row;
+        const std::size_t dn_w_b = h_cnt * dn_code_row;
+        const std::size_t dn_s_b = h_cnt * dn_scale_row;
+        const std::size_t gu_code_b = gu_rows * gu_code_row;
+        const std::size_t gu_scale_b = gu_rows * gu_scale_row;
+        const std::size_t dn_code_b = h_cnt * dn_code_row;
+        const std::size_t dn_scale_b = h_cnt * dn_scale_row;
+
+        auto check_proj0 = [&](const char* proj, std::size_t rows, std::size_t cols) {
+            const std::string ep = pfx + "0." + proj;
+            const checkpoint::TensorInfo& w = bundle_.require(ep + ".weight");
+            const checkpoint::TensorInfo& s = bundle_.require(ep + ".weight_scale");
+            const checkpoint::TensorInfo& s2 = bundle_.require(ep + ".weight_scale_2");
+            SEPPIA_CHECK(w.storage == weights::Storage::u8 && w.bytes == rows * (cols / 2) &&
+                             s.storage == weights::Storage::fp8_e4m3 &&
+                             s.bytes == rows * (cols / 16) && s2.storage == weights::Storage::f32 &&
+                             s2.bytes == sizeof(float),
+                         "qwen4 load: ModelOpt NVFP4 layout mismatch at " + ep);
+        };
+        check_proj0("gate_proj", i_cnt, h_cnt);
+        check_proj0("up_proj", i_cnt, h_cnt);
+        check_proj0("down_proj", h_cnt, i_cnt);
+
+        if (!modelopt_nvfp4_logged_) {
+            modelopt_nvfp4_logged_ = true;
+            log::info("qwen4 load: ModelOpt NVFP4 per-expert experts detected (" + pfx + ")");
+        }
+
+        std::vector<std::byte> codes(e_cnt * gu_code_b);
+        std::vector<std::byte> scales(e_cnt * gu_scale_b);
+        std::vector<std::byte> w2_codes(e_cnt * dn_code_b);
+        std::vector<std::byte> w2_scales(e_cnt * dn_scale_b);
+        std::vector<float> w13_factors(e_cnt);
+        std::vector<float> w2_factors(e_cnt);
+
+        for (int e = 0; e < num_experts; ++e) {
+            const std::string ep = pfx + std::to_string(e) + ".";
+            const std::vector<std::byte> gw = bundle_.read_bytes(ep + "gate_proj.weight");
+            const std::vector<std::byte> uw = bundle_.read_bytes(ep + "up_proj.weight");
+            const std::vector<std::byte> gs = bundle_.read_bytes(ep + "gate_proj.weight_scale");
+            const std::vector<std::byte> us = bundle_.read_bytes(ep + "up_proj.weight_scale");
+            const std::vector<std::byte> dw = bundle_.read_bytes(ep + "down_proj.weight");
+            const std::vector<std::byte> ds = bundle_.read_bytes(ep + "down_proj.weight_scale");
+            SEPPIA_CHECK(gw.size() == gu_w_b && uw.size() == gu_w_b && gs.size() == gu_s_b &&
+                             us.size() == gu_s_b && dw.size() == dn_w_b && ds.size() == dn_s_b,
+                         "qwen4 load: ModelOpt NVFP4 expert size mismatch at " + ep);
+
+            const std::size_t eb = static_cast<std::size_t>(e);
+            std::byte* dc = codes.data() + eb * gu_code_b;
+            std::byte* dsc = scales.data() + eb * gu_scale_b;
+            for (int r = 0; r < inter; ++r) {
+                std::memcpy(dc + static_cast<std::size_t>(2 * r) * gu_code_row,
+                            gw.data() + static_cast<std::size_t>(r) * gu_code_row, gu_code_row);
+                std::memcpy(dc + (static_cast<std::size_t>(2 * r) + 1u) * gu_code_row,
+                            uw.data() + static_cast<std::size_t>(r) * gu_code_row, gu_code_row);
+                std::memcpy(dsc + static_cast<std::size_t>(2 * r) * gu_scale_row,
+                            gs.data() + static_cast<std::size_t>(r) * gu_scale_row, gu_scale_row);
+                std::memcpy(dsc + (static_cast<std::size_t>(2 * r) + 1u) * gu_scale_row,
+                            us.data() + static_cast<std::size_t>(r) * gu_scale_row, gu_scale_row);
+            }
+            std::memcpy(w2_codes.data() + eb * dn_code_b, dw.data(), dn_w_b);
+            std::memcpy(w2_scales.data() + eb * dn_scale_b, ds.data(), dn_s_b);
+
+            const std::vector<float> fg = bundle_.read_f32(ep + "gate_proj.weight_scale_2");
+            const std::vector<float> fu = bundle_.read_f32(ep + "up_proj.weight_scale_2");
+            const std::vector<float> fd = bundle_.read_f32(ep + "down_proj.weight_scale_2");
+            SEPPIA_CHECK(fg.size() == 1u && fu.size() == 1u && fd.size() == 1u && fg[0] == fu[0],
+                         "qwen4 load: ModelOpt NVFP4 gate/up global scale mismatch at " + ep);
+            w13_factors[eb] = fg[0];
+            w2_factors[eb] = fd[0];
+        }
+
+        if (on_host) {
+            cuda::PinnedHost& mc = alloc_pinned(*moe_pinned, pfx, codes.size(), "w13.codes");
+            std::memcpy(mc.data(), codes.data(), codes.size());
+            cuda::PinnedHost& ms = alloc_pinned(*moe_pinned, pfx, scales.size(), "w13.scales");
+            std::memcpy(ms.data(), scales.data(), scales.size());
+            cuda::PinnedHost& mw2 = alloc_pinned(*moe_pinned, pfx, w2_codes.size(), "w2.codes");
+            std::memcpy(mw2.data(), w2_codes.data(), w2_codes.size());
+            cuda::PinnedHost& mw2s = alloc_pinned(*moe_pinned, pfx, w2_scales.size(), "w2.scales");
+            std::memcpy(mw2s.data(), w2_scales.data(), w2_scales.size());
+            ex.w13 = mc.device_ptr();
+            ex.w13_scale = ms.device_ptr();
+            ex.w2 = mw2.device_ptr();
+            ex.w2_scale = mw2s.device_ptr();
+        } else {
+            model::upload_pair(codes.data(), codes.size(), scales.data(), scales.size(), heap_,
+                               uploader_, stream_, ex.w13, ex.w13_scale);
+            model::upload_pair(w2_codes.data(), w2_codes.size(), w2_scales.data(), w2_scales.size(),
+                               heap_, uploader_, stream_, ex.w2, ex.w2_scale);
+        }
+        ex.w13_factor = upload_f32(w13_factors);
+        ex.w2_factor = upload_f32(w2_factors);
+        ex.w13_format = weights::ExpertFormat::nvfp4;
+        ex.w2_format = weights::ExpertFormat::nvfp4;
+        return ex;
+    }
 };
 
 HcWeights load_hc(Loader& ld, std::string_view gguf_prefix, std::string_view hf_prefix,
